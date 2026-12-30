@@ -1,9 +1,10 @@
 //! SQL text generation per dialect: quoting, introspection queries, table
 //! pages and row edits. Pure functions, so they are unit-tested without a server.
 
-use crate::DbDriver;
+use crate::{DbDriver, DbReferentialAction, ForeignKey};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::borrow::Cow;
 
 pub fn quote_ident(driver: DbDriver, name: &str) -> String {
     match driver {
@@ -279,7 +280,7 @@ pub fn table_comment(driver: DbDriver, schema: &str, table: &str) -> Option<Stri
 /// PostgreSQL: `owner, tablespace, access method, storage options (name=value per line),
 /// partition key, persistence (p/u/t)`, and after the comment 1 for a foreign table.
 /// MySQL: `engine, the engines to choose from, row format, create options, 1 where a tablespace can
-/// be named`; [`mysql_ddl_properties`] has the rest.
+/// be named`, and after the comment `version()`; [`mysql_ddl_properties`] has the rest.
 /// SQL Server: `filegroup, partition scheme (column), the lowest and the highest data compression
 /// of the partitions`, which differ when the partitions do; no row for a memory-optimized table.
 /// Oracle: `tablespace, partition key, Y for a temporary table, pctfree, initrans, data compression`,
@@ -303,11 +304,13 @@ pub fn table_properties(driver: DbDriver, schema: &str, table: &str) -> Option<S
         )),
         // MariaDB parses `tablespace` and ignores it. `BLACKHOLE` and
         // `MRG_MYISAM` would discard the table's rows; the other two engines left out take no user tables.
+        // Trailing `version()` tells `mysql_default_referential_action` whether `SHOW CREATE TABLE` omits
+        // `RESTRICT` (MySQL 5.x / MariaDB) or `NO ACTION` (MySQL 8+).
         DbDriver::Mysql => Some(format!(
             "SELECT engine, (SELECT GROUP_CONCAT(e.engine ORDER BY e.engine) FROM information_schema.engines e \
              WHERE e.support IN ('YES', 'DEFAULT') \
              AND e.engine NOT IN ('BLACKHOLE', 'MRG_MYISAM', 'PERFORMANCE_SCHEMA', 'SEQUENCE')), row_format, create_options, \
-             CASE WHEN engine = 'InnoDB' AND version() NOT LIKE '%MariaDB%' THEN 1 END, table_comment \
+             CASE WHEN engine = 'InnoDB' AND version() NOT LIKE '%MariaDB%' THEN 1 END, table_comment, version() \
              FROM information_schema.tables \
              WHERE table_schema = {s} AND table_name = {t} AND table_type <> 'VIEW'"
         )),
@@ -390,6 +393,429 @@ pub fn mysql_ddl_properties(ddl: &str) -> (Option<String>, Option<String>) {
         }
     });
     (tablespace, partitioning)
+}
+
+#[derive(PartialEq, Eq)]
+enum DdlToken<'a> {
+    Word(&'a str),
+    Ident(Cow<'a, str>),
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Other,
+}
+
+impl DdlToken<'_> {
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(self, Self::Word(w) if w.eq_ignore_ascii_case(kw))
+    }
+
+    fn ident(&self) -> Option<&str> {
+        match self {
+            Self::Word(s) => Some(s),
+            Self::Ident(s) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+fn skip_ddl_trivia(mut rest: &str) -> Result<&str, ()> {
+    loop {
+        rest = rest.trim_start_matches(char::is_whitespace);
+        if let Some(after) = rest.strip_prefix("/*") {
+            let (_, tail) = after.split_once("*/").ok_or(())?;
+            rest = tail;
+        } else if rest.starts_with('#')
+            || rest
+                .strip_prefix("--")
+                .is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_whitespace() || c.is_control()))
+        {
+            rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
+        } else {
+            return Ok(rest);
+        }
+    }
+}
+
+fn scan_quoted_ident<'a>(rest: &mut &'a str, quote: char) -> Result<Cow<'a, str>, ()> {
+    let inner = &rest[quote.len_utf8()..];
+    let mut chars = inner.char_indices();
+    let mut owned: Option<String> = None;
+    while let Some((idx, c)) = chars.next() {
+        if c == quote {
+            if chars.as_str().starts_with(quote) {
+                let buf = owned.get_or_insert_with(|| inner[..idx].to_owned());
+                chars.next();
+                buf.push(quote);
+            } else {
+                *rest = chars.as_str();
+                return Ok(match owned {
+                    Some(s) => Cow::Owned(s),
+                    None => Cow::Borrowed(&inner[..idx]),
+                });
+            }
+        } else if let Some(buf) = owned.as_mut() {
+            buf.push(c);
+        }
+    }
+    *rest = "";
+    Err(())
+}
+
+fn scan_string_literal(rest: &mut &str, quote: char, backslash_escapes: bool) -> Result<(), ()> {
+    let mut chars = rest[quote.len_utf8()..].chars();
+    while let Some(c) = chars.next() {
+        if backslash_escapes && c == '\\' {
+            if chars.next().is_none() {
+                *rest = "";
+                return Err(());
+            }
+        } else if c == quote {
+            if chars.as_str().starts_with(quote) {
+                chars.next();
+            } else {
+                *rest = chars.as_str();
+                return Ok(());
+            }
+        }
+    }
+    *rest = "";
+    Err(())
+}
+
+/// Returns `Ok(None)` at clean EOF and `Err(())` on unterminated comments, quotes, or strings.
+fn next_ddl_token<'a>(
+    rest: &mut &'a str,
+    ansi_quotes: bool,
+    backslash_escapes: bool,
+) -> Result<Option<DdlToken<'a>>, ()> {
+    *rest = skip_ddl_trivia(rest)?;
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    match rest.as_bytes()[0] {
+        b'`' => scan_quoted_ident(rest, '`').map(|id| Some(DdlToken::Ident(id))),
+        b'"' if ansi_quotes => scan_quoted_ident(rest, '"').map(|id| Some(DdlToken::Ident(id))),
+        b'\'' | b'"' => {
+            let quote = rest.as_bytes()[0] as char;
+            scan_string_literal(rest, quote, backslash_escapes)?;
+            Ok(Some(DdlToken::Other))
+        }
+        b'(' => {
+            *rest = &rest[1..];
+            Ok(Some(DdlToken::LParen))
+        }
+        b')' => {
+            *rest = &rest[1..];
+            Ok(Some(DdlToken::RParen))
+        }
+        b',' => {
+            *rest = &rest[1..];
+            Ok(Some(DdlToken::Comma))
+        }
+        b'.' => {
+            *rest = &rest[1..];
+            Ok(Some(DdlToken::Dot))
+        }
+        _ => {
+            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(rest.len());
+            if end > 0 {
+                let word = &rest[..end];
+                *rest = &rest[end..];
+                Ok(Some(DdlToken::Word(word)))
+            } else {
+                let len = rest.chars().next().map_or(1, char::len_utf8);
+                *rest = &rest[len..];
+                Ok(Some(DdlToken::Other))
+            }
+        }
+    }
+}
+
+fn parse_mysql_ident_list(tokens: &[DdlToken<'_>], i: &mut usize) -> Option<Vec<String>> {
+    if tokens.get(*i) != Some(&DdlToken::LParen) {
+        return None;
+    }
+    *i += 1;
+    let mut cols = Vec::new();
+    loop {
+        cols.push(tokens.get(*i)?.ident()?.to_owned());
+        *i += 1;
+        // Skip an optional index prefix length like `(10)` if present.
+        if tokens.get(*i) == Some(&DdlToken::LParen) {
+            let mut depth = 0usize;
+            while let Some(tok) = tokens.get(*i) {
+                *i += 1;
+                match tok {
+                    DdlToken::LParen => depth += 1,
+                    DdlToken::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match tokens.get(*i) {
+            Some(DdlToken::Comma) => *i += 1,
+            Some(DdlToken::RParen) => {
+                *i += 1;
+                return Some(cols);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn parse_referential_action(clause: &[DdlToken<'_>], i: &mut usize) -> Option<DbReferentialAction> {
+    let w0 = match clause.get(*i)? {
+        DdlToken::Word(w) => *w,
+        _ => return None,
+    };
+    if w0.eq_ignore_ascii_case("CASCADE") {
+        *i += 1;
+        return Some(DbReferentialAction::Cascade);
+    }
+    if w0.eq_ignore_ascii_case("RESTRICT") {
+        *i += 1;
+        return Some(DbReferentialAction::Restrict);
+    }
+    let DdlToken::Word(w1) = clause.get(*i + 1)? else { return None };
+    let action = if w0.eq_ignore_ascii_case("SET") && w1.eq_ignore_ascii_case("NULL") {
+        DbReferentialAction::SetNull
+    } else if w0.eq_ignore_ascii_case("SET") && w1.eq_ignore_ascii_case("DEFAULT") {
+        DbReferentialAction::SetDefault
+    } else if w0.eq_ignore_ascii_case("NO") && w1.eq_ignore_ascii_case("ACTION") {
+        DbReferentialAction::NoAction
+    } else {
+        return None;
+    };
+    *i += 2;
+    Some(action)
+}
+
+/// Returns `Ok(None)` for non-FK clauses and `Err(())` for a `FOREIGN KEY` clause with
+/// unrecognized or malformed syntax so the caller can fall back to catalog queries.
+fn parse_mysql_fk_clause(
+    clause: &[DdlToken<'_>],
+    schema: &str,
+    table: &str,
+    default_action: DbReferentialAction,
+) -> Result<Option<ForeignKey>, ()> {
+    let mut i = 0;
+    let name = if clause.get(i).is_some_and(|t| t.is_kw("CONSTRAINT")) {
+        i += 1;
+        if clause.get(i).is_some_and(|t| t.is_kw("FOREIGN")) && clause.get(i + 1).is_some_and(|t| t.is_kw("KEY")) {
+            None
+        } else {
+            let Some(cname) = clause.get(i).and_then(DdlToken::ident) else { return Ok(None) };
+            i += 1;
+            Some(cname.to_owned())
+        }
+    } else {
+        None
+    };
+    if !clause.get(i).is_some_and(|t| t.is_kw("FOREIGN")) || !clause.get(i + 1).is_some_and(|t| t.is_kw("KEY")) {
+        return Ok(None);
+    }
+    i += 2;
+    if clause.get(i).and_then(DdlToken::ident).is_some() {
+        i += 1;
+    }
+    let columns = parse_mysql_ident_list(clause, &mut i).ok_or(())?;
+    if !clause.get(i).is_some_and(|t| t.is_kw("REFERENCES")) {
+        return Err(());
+    }
+    i += 1;
+    let first = clause.get(i).and_then(DdlToken::ident).ok_or(())?;
+    i += 1;
+    let (ref_schema, ref_table) = if clause.get(i) == Some(&DdlToken::Dot) {
+        i += 1;
+        let second = clause.get(i).and_then(DdlToken::ident).ok_or(())?;
+        i += 1;
+        (first.to_owned(), second.to_owned())
+    } else {
+        (schema.to_owned(), first.to_owned())
+    };
+    let ref_columns = parse_mysql_ident_list(clause, &mut i).ok_or(())?;
+    if columns.len() != ref_columns.len() {
+        return Err(());
+    }
+    let (mut on_delete, mut on_update) = (None, None);
+    while i < clause.len() {
+        if clause[i].is_kw("MATCH") {
+            if !matches!(clause.get(i + 1), Some(DdlToken::Word(_))) {
+                return Err(());
+            }
+            i += 2;
+        } else if clause[i].is_kw("ON") {
+            i += 1;
+            let is_delete = if clause.get(i).is_some_and(|t| t.is_kw("DELETE")) {
+                true
+            } else if clause.get(i).is_some_and(|t| t.is_kw("UPDATE")) {
+                false
+            } else {
+                return Err(());
+            };
+            i += 1;
+            let action = parse_referential_action(clause, &mut i).ok_or(())?;
+            if is_delete {
+                on_delete = Some(action);
+            } else {
+                on_update = Some(action);
+            }
+        } else {
+            return Err(());
+        }
+    }
+    Ok(Some(ForeignKey {
+        schema: schema.to_owned(),
+        table: table.to_owned(),
+        columns,
+        ref_schema,
+        ref_table,
+        ref_columns,
+        name,
+        on_delete: Some(on_delete.unwrap_or(default_action)),
+        on_update: Some(on_update.unwrap_or(default_action)),
+    }))
+}
+
+fn mysql_clause_has_check(clause: &[DdlToken<'_>]) -> bool {
+    let mut depth = 0usize;
+    for pair in clause.windows(2) {
+        match pair[0] {
+            DdlToken::LParen => depth += 1,
+            DdlToken::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && pair[0].is_kw("CHECK") && pair[1] == DdlToken::LParen => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Implicit `ON DELETE` / `ON UPDATE` action omitted from `SHOW CREATE TABLE`:
+/// `RESTRICT` on MySQL 5.x and MariaDB, `NO ACTION` on MySQL 8+.
+pub(crate) fn mysql_default_referential_action(version: Option<&str>) -> DbReferentialAction {
+    match version {
+        Some(v)
+            if v.to_ascii_lowercase().contains("mariadb")
+                || v.split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|m| m < 8) =>
+        {
+            DbReferentialAction::Restrict
+        }
+        _ => DbReferentialAction::NoAction,
+    }
+}
+
+fn parse_mysql_ddl_constraints_pass(
+    mut rest: &str,
+    schema: &str,
+    table: &str,
+    default_action: DbReferentialAction,
+    backslash_escapes: bool,
+) -> Option<(Vec<ForeignKey>, bool)> {
+    if !next_ddl_token(&mut rest, false, backslash_escapes).ok()??.is_kw("CREATE") {
+        return None;
+    }
+    let mut tok = next_ddl_token(&mut rest, false, backslash_escapes).ok()??;
+    if tok.is_kw("TEMPORARY") {
+        tok = next_ddl_token(&mut rest, false, backslash_escapes).ok()??;
+    }
+    if !tok.is_kw("TABLE") {
+        // Views (`CREATE [ALGORITHM=...] [DEFINER=...] [SQL SECURITY ...] VIEW ...`) and
+        // MariaDB sequences have no foreign keys or check constraints.
+        let mut cursor = Some(tok);
+        while let Some(t) = cursor {
+            if t.is_kw("VIEW") || t.is_kw("SEQUENCE") {
+                return Some((Vec::new(), false));
+            }
+            if t == DdlToken::LParen || t.is_kw("AS") {
+                return None;
+            }
+            cursor = next_ddl_token(&mut rest, false, backslash_escapes).ok()?;
+        }
+        return None;
+    }
+    // `SHOW CREATE TABLE` quotes every identifier with `"` under `ANSI_QUOTES` and `` ` `` otherwise.
+    let ansi_quotes = skip_ddl_trivia(rest).ok()?.starts_with('"');
+    next_ddl_token(&mut rest, ansi_quotes, backslash_escapes).ok()??.ident()?;
+    let mut tok = next_ddl_token(&mut rest, ansi_quotes, backslash_escapes).ok()??;
+    if tok == DdlToken::Dot {
+        next_ddl_token(&mut rest, ansi_quotes, backslash_escapes).ok()??.ident()?;
+        tok = next_ddl_token(&mut rest, ansi_quotes, backslash_escapes).ok()??;
+    }
+    if tok != DdlToken::LParen {
+        return None;
+    }
+
+    let mut foreign_keys = Vec::new();
+    let mut has_checks = false;
+    let mut clause = Vec::new();
+    let mut depth = 0usize;
+    let mut finish_clause = |clause: &mut Vec<DdlToken<'_>>| -> Result<(), ()> {
+        if clause.is_empty() {
+            return Ok(());
+        }
+        if let Some(fk) = parse_mysql_fk_clause(clause, schema, table, default_action)? {
+            foreign_keys.push(fk);
+        } else if !has_checks && mysql_clause_has_check(clause) {
+            has_checks = true;
+        }
+        clause.clear();
+        Ok(())
+    };
+    while let Some(tok) = next_ddl_token(&mut rest, ansi_quotes, backslash_escapes).ok()? {
+        match tok {
+            DdlToken::LParen => {
+                depth += 1;
+                clause.push(tok);
+            }
+            DdlToken::RParen if depth == 0 => {
+                finish_clause(&mut clause).ok()?;
+                // Drain table options to clean EOF so a quote/escape desync inside the body
+                // cannot falsely terminate at a `)` inside a later literal.
+                let mut tail_depth = 0usize;
+                while let Some(tail) = next_ddl_token(&mut rest, ansi_quotes, backslash_escapes).ok()? {
+                    match tail {
+                        DdlToken::LParen => tail_depth += 1,
+                        DdlToken::RParen if tail_depth == 0 => return None,
+                        DdlToken::RParen => tail_depth -= 1,
+                        _ => {}
+                    }
+                }
+                if tail_depth != 0 {
+                    return None;
+                }
+                foreign_keys.sort_by(|a, b| a.name.cmp(&b.name));
+                return Some((foreign_keys, has_checks));
+            }
+            DdlToken::RParen => {
+                depth -= 1;
+                clause.push(tok);
+            }
+            DdlToken::Comma if depth == 0 => finish_clause(&mut clause).ok()?,
+            _ => clause.push(tok),
+        }
+    }
+    None
+}
+
+/// Foreign keys and whether any `CHECK (...)` constraint is declared in a MySQL `SHOW CREATE TABLE`
+/// DDL, parsed in a single pass to avoid MySQL 5.x's full-instance `key_column_usage` scan and
+/// `< 8.0.16`'s missing `check_constraints` table. Returns `Some(([], false))` for views/sequences,
+/// and `None` if the DDL is truncated or unrecognized so the caller can fall back to catalog queries.
+pub(crate) fn mysql_ddl_constraints(
+    ddl: &str,
+    schema: &str,
+    table: &str,
+    default_action: DbReferentialAction,
+) -> Option<(Vec<ForeignKey>, bool)> {
+    parse_mysql_ddl_constraints_pass(ddl, schema, table, default_action, true)
+        .or_else(|| parse_mysql_ddl_constraints_pass(ddl, schema, table, default_action, false))
 }
 
 /// Rows: `index name, unique (0/1), column, key` (one row per indexed column, in order); `key` is
@@ -681,6 +1107,7 @@ pub fn table_foreign_keys(driver: DbDriver, schema: &str, table: &str) -> String
              JOIN information_schema.referential_constraints r ON r.constraint_schema = k.constraint_schema \
              AND r.table_name = k.table_name AND r.constraint_name = k.constraint_name \
              WHERE k.referenced_table_name IS NOT NULL AND k.table_schema = {s} AND k.table_name = {t} \
+             AND r.constraint_schema = {s} AND r.table_name = {t} \
              ORDER BY k.constraint_name, k.ordinal_position"
         ),
         DbDriver::SqlServer => format!(
@@ -1630,6 +2057,214 @@ mod tests {
             (None, some("KEY (`id`)"))
         );
         assert_eq!(mysql_ddl_properties("CREATE TABLE `t` (\n  `id` int\n) ENGINE=MyISAM"), (None, None));
+    }
+
+    #[test]
+    fn mysql_ddl_constraints_parses_foreign_keys_and_actions() {
+        let ddl = concat!(
+            "CREATE TABLE `orders` (\n",
+            "  `id` int NOT NULL,\n",
+            "  `customer_id` int DEFAULT NULL,\n",
+            "  `region` int DEFAULT NULL,\n",
+            "  `parent_id` int DEFAULT NULL,\n",
+            "  PRIMARY KEY (`id`),\n",
+            "  KEY `orders_customer_fk` (`customer_id`),\n",
+            "  CONSTRAINT `z_orders_customer_fk` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ",
+            "ON DELETE CASCADE ON UPDATE SET NULL,\n",
+            "  CONSTRAINT `a_cross_fk` FOREIGN KEY (`region`, `customer_id`) ",
+            "REFERENCES `other_db`.`customers` (`region`, `id`) ON UPDATE RESTRICT ON DELETE NO ACTION,\n",
+            "  CONSTRAINT `m_defaults_fk` FOREIGN KEY (`parent_id`) REFERENCES `orders` (`id`),\n",
+            "  CONSTRAINT FOREIGN KEY `unnamed_idx` (`parent_id`(10)) REFERENCES `orders` (`id`) ",
+            "MATCH SIMPLE ON DELETE SET DEFAULT\n",
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        );
+        let (keys, has_checks) = mysql_ddl_constraints(ddl, "shop", "orders", DbReferentialAction::NoAction).unwrap();
+        assert!(!has_checks);
+        assert_eq!(
+            keys,
+            vec![
+                ForeignKey {
+                    schema: "shop".into(),
+                    table: "orders".into(),
+                    columns: vec!["parent_id".into()],
+                    ref_schema: "shop".into(),
+                    ref_table: "orders".into(),
+                    ref_columns: vec!["id".into()],
+                    name: None,
+                    on_delete: Some(DbReferentialAction::SetDefault),
+                    on_update: Some(DbReferentialAction::NoAction),
+                },
+                ForeignKey {
+                    schema: "shop".into(),
+                    table: "orders".into(),
+                    columns: vec!["region".into(), "customer_id".into()],
+                    ref_schema: "other_db".into(),
+                    ref_table: "customers".into(),
+                    ref_columns: vec!["region".into(), "id".into()],
+                    name: Some("a_cross_fk".into()),
+                    on_delete: Some(DbReferentialAction::NoAction),
+                    on_update: Some(DbReferentialAction::Restrict),
+                },
+                ForeignKey {
+                    schema: "shop".into(),
+                    table: "orders".into(),
+                    columns: vec!["parent_id".into()],
+                    ref_schema: "shop".into(),
+                    ref_table: "orders".into(),
+                    ref_columns: vec!["id".into()],
+                    name: Some("m_defaults_fk".into()),
+                    on_delete: Some(DbReferentialAction::NoAction),
+                    on_update: Some(DbReferentialAction::NoAction),
+                },
+                ForeignKey {
+                    schema: "shop".into(),
+                    table: "orders".into(),
+                    columns: vec!["customer_id".into()],
+                    ref_schema: "shop".into(),
+                    ref_table: "customers".into(),
+                    ref_columns: vec!["id".into()],
+                    name: Some("z_orders_customer_fk".into()),
+                    on_delete: Some(DbReferentialAction::Cascade),
+                    on_update: Some(DbReferentialAction::SetNull),
+                },
+            ]
+        );
+        // Server version maps omitted actions to RESTRICT on MySQL 5.x / MariaDB and NO ACTION on MySQL 8+.
+        assert_eq!(mysql_default_referential_action(Some("5.7.44")), DbReferentialAction::Restrict);
+        assert_eq!(mysql_default_referential_action(Some("10.11.8-MariaDB")), DbReferentialAction::Restrict);
+        assert_eq!(mysql_default_referential_action(Some("8.0.36")), DbReferentialAction::NoAction);
+        assert_eq!(mysql_default_referential_action(None), DbReferentialAction::NoAction);
+        let (keys_5x, _) = mysql_ddl_constraints(ddl, "shop", "orders", DbReferentialAction::Restrict).unwrap();
+        let default_fk = keys_5x.iter().find(|k| k.name.as_deref() == Some("m_defaults_fk")).unwrap();
+        assert_eq!(
+            (default_fk.on_delete, default_fk.on_update),
+            (Some(DbReferentialAction::Restrict), Some(DbReferentialAction::Restrict))
+        );
+    }
+
+    #[test]
+    fn mysql_ddl_constraints_handles_quoting_sql_modes_views_and_malformed_ddl() {
+        let def = DbReferentialAction::NoAction;
+        // Backtick escapes, identifiers with commas/parens/keywords, comments, and string literals.
+        let backtick = concat!(
+            "CREATE TEMPORARY TABLE `ord``s` (\n",
+            "  `foreign` int COMMENT 'CONSTRAINT `fake` FOREIGN KEY (`a`) REFERENCES `b` (`c`) \\' '' \\\\',\n",
+            "  `a, (b)` int, /* CONSTRAINT `commented` FOREIGN KEY (`a`) REFERENCES `b` (`c`) */\n",
+            "  -- CONSTRAINT `line_comment` FOREIGN KEY (`a`) REFERENCES `b` (`c`)\n",
+            "  # CONSTRAINT `hash_comment` FOREIGN KEY (`a`) REFERENCES `b` (`c`)\n",
+            "  CONSTRAINT `fk``1` FOREIGN KEY (`a, (b)`) REFERENCES `ref``db`.`t``1` (`k``1`) ON DELETE RESTRICT\n",
+            ") ENGINE=InnoDB COMMENT='CONSTRAINT `tail` FOREIGN KEY (`a`) REFERENCES `b` (`c`)'"
+        );
+        let (keys, has_checks) = mysql_ddl_constraints(backtick, "shop", "ord`s", def).unwrap();
+        assert!(!has_checks);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name.as_deref(), Some("fk`1"));
+        assert_eq!(keys[0].columns, ["a, (b)"]);
+        assert_eq!(keys[0].ref_schema, "ref`db");
+        assert_eq!(keys[0].ref_table, "t`1");
+        assert_eq!(keys[0].ref_columns, ["k`1"]);
+        assert_eq!(keys[0].on_delete, Some(DbReferentialAction::Restrict));
+
+        // ANSI_QUOTES double-quoted identifiers with doubled-quote escapes.
+        let ansi = concat!(
+            "CREATE TABLE \"shop\".\"orders\" (\n",
+            "  \"user\"\"id\" int,\n",
+            "  CONSTRAINT \"fk\"\"1\" FOREIGN KEY (\"user\"\"id\") REFERENCES \"other\"\"db\".\"u\"\"1\" (\"id\") ",
+            "ON DELETE CASCADE\n",
+            ") ENGINE=InnoDB"
+        );
+        let (keys, has_checks) = mysql_ddl_constraints(ansi, "shop", "orders", def).unwrap();
+        assert!(!has_checks);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name.as_deref(), Some("fk\"1"));
+        assert_eq!(keys[0].columns, ["user\"id"]);
+        assert_eq!(keys[0].ref_schema, "other\"db");
+        assert_eq!(keys[0].ref_table, "u\"1");
+        assert_eq!(keys[0].ref_columns, ["id"]);
+        assert_eq!(keys[0].on_delete, Some(DbReferentialAction::Cascade));
+
+        // Default mode (non-ANSI_QUOTES): double-quoted string with `\"` inside CHECK must not desync following FK.
+        let dq_escape = concat!(
+            "CREATE TABLE `t` (\n",
+            "  `x` varchar(20) CHECK (`x` <> \"a\\\"b\"),\n",
+            "  `cid` int,\n",
+            "  CONSTRAINT `fk_c` FOREIGN KEY (`cid`) REFERENCES `c` (`id`)\n",
+            ") ENGINE=InnoDB"
+        );
+        let (keys, has_checks) = mysql_ddl_constraints(dq_escape, "shop", "t", def).unwrap();
+        assert!(has_checks);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name.as_deref(), Some("fk_c"));
+
+        // NO_BACKSLASH_ESCAPES: literal trailing backslash even when a later COMMENT contains `)` must retry Pass 2.
+        let no_bs = concat!(
+            "CREATE TABLE `t` (\n",
+            "  `dir` varchar(20) DEFAULT 'C:\\',\n",
+            "  `cid` int,\n",
+            "  CONSTRAINT `fk_c` FOREIGN KEY (`cid`) REFERENCES `c` (`id`),\n",
+            "  `note` varchar(20) COMMENT '1) primary'\n",
+            ") ENGINE=InnoDB"
+        );
+        let (keys, has_checks) = mysql_ddl_constraints(no_bs, "shop", "t", def).unwrap();
+        assert!(!has_checks);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name.as_deref(), Some("fk_c"));
+
+        // Views and sequences return Some(([], false)) without triggering fallback.
+        let view = "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS \
+                    select 'CONSTRAINT `f` FOREIGN KEY (`a`) REFERENCES `b` (`c`)' AS `s`";
+        assert_eq!(mysql_ddl_constraints(view, "shop", "v", def), Some((Vec::new(), false)));
+        assert_eq!(
+            mysql_ddl_constraints("CREATE SEQUENCE `s` start with 1 minvalue 1", "shop", "s", def),
+            Some((Vec::new(), false))
+        );
+
+        // Truncated DDL (including `\'` + `)` inside a truncated string), unrecognized DDL, and
+        // unrecognized FOREIGN KEY syntax (e.g. MariaDB temporal PERIOD) fail closed to None.
+        for unparsed in [
+            "CREATE TABLE `t` (\n  `id` int",
+            "CREATE TABLE `t` (`note` varchar(20) DEFAULT 'a\\')b', `cid` int, CONSTRAINT `fk_c` FOREIGN KEY (`cid`) REFERENCES `c` (`id`)",
+            "CREATE TABLE `t` (`id` int, CONSTRAINT `fk_p` FOREIGN KEY (`id`, PERIOD `p`) REFERENCES `parent` (`id`, PERIOD `p`))",
+            "SELECT 1",
+        ] {
+            assert_eq!(mysql_ddl_constraints(unparsed, "shop", "t", def), None, "expected None for: {unparsed}");
+        }
+    }
+
+    #[test]
+    fn mysql_ddl_constraints_distinguishes_real_checks_from_decoys() {
+        let def = DbReferentialAction::NoAction;
+        for with_check in [
+            "CREATE TABLE `lines` (\n  `qty` int,\n  CONSTRAINT `lines_qty_check` CHECK ((`qty` > 0))\n)",
+            "CREATE TABLE `lines` (\n  `qty` int,\n  CONSTRAINT `c1` CHECK ((`qty` > 0)) /*!80016 NOT ENFORCED */\n)",
+            "CREATE TABLE `lines` (\n  `qty` int,\n  CHECK (`qty` > 0)\n)",
+            // MariaDB column-level inline CHECK.
+            "CREATE TABLE `lines` (\n  `age` int(11) DEFAULT NULL CHECK (`age` > 0)\n)",
+        ] {
+            assert!(
+                mysql_ddl_constraints(with_check, "shop", "lines", def).unwrap().1,
+                "expected check in: {with_check}"
+            );
+        }
+        for without_check in [
+            "CREATE TABLE `t` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB",
+            "CREATE TABLE `t` (\n  `check` int,\n  `note` varchar(50) COMMENT 'CHECK (`qty` > 0) \\' ''',\n  \
+             `state` enum('CHECK', 'OK') DEFAULT ('CHECK'),\n  /* CHECK (`id` > 0) */\n  -- CHECK (`id` > 0)\n  \
+             KEY `check` (`check`)\n) ENGINE=InnoDB COMMENT='CHECK (1 = 1)'",
+            "CREATE ALGORITHM=UNDEFINED VIEW `v` AS select 1 WHERE CHECK (1)",
+        ] {
+            assert!(
+                !mysql_ddl_constraints(without_check, "shop", "t", def).unwrap().1,
+                "unexpected check in: {without_check}"
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_table_foreign_keys_filters_referential_constraints() {
+        let q = table_foreign_keys(DbDriver::Mysql, "shop's", "orders");
+        assert!(q.contains("k.table_schema = 'shop''s' AND k.table_name = 'orders'"), "{q}");
+        assert!(q.contains("r.constraint_schema = 'shop''s' AND r.table_name = 'orders'"), "{q}");
     }
 
     #[test]

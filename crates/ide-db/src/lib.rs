@@ -10,6 +10,8 @@ pub use external_tunnel::stop_external_tunnels_on_exit;
 mod jdbc;
 mod local_settings;
 mod manual_session;
+#[cfg(test)]
+mod mysql_details_test;
 mod route;
 mod tunnel_approval;
 pub use jdbc::{DbJdbcDriver, jdbc_driver_classes};
@@ -1769,24 +1771,22 @@ impl DbManager {
         // Everything below describes the same table and none of it feeds the next, so it goes
         // out together. Serialised, this is four round trips on the path that opens a table
         // (`table_page_on` calls this for the primary key), which is what makes opening a table
-        // feel slow on a remote server. Five queries against a pool of four (`conn.rs`'s `MAX`),
-        // so one waits — still one round trip rather than five.
+        // feel slow on a remote server. For MySQL, `SHOW CREATE TABLE` carries foreign keys and
+        // signals whether `CHECK` constraints exist, so `fk_q` and `check_q` are omitted from the
+        // initial batch (avoiding MySQL 5.x's full-instance `key_column_usage` scan and < 8.0.16's
+        // missing `check_constraints` table) and run only on fallback or when a `CHECK` is present.
         type Rows = Vec<Vec<Option<String>>>;
         let keys = !matches!(driver, DbDriver::Clickhouse | DbDriver::Snowflake);
-        let (index_q, fk_q, trigger_q) = (
-            sql::indexes(driver, schema, table),
-            sql::table_foreign_keys(driver, schema, table),
-            sql::triggers(driver, schema, table),
-        );
-        let ddl_q =
-            (driver == DbDriver::Mysql).then(|| format!("SHOW CREATE TABLE {}", sql::qualified(driver, schema, table)));
+        let mysql = driver == DbDriver::Mysql;
+        let (index_q, trigger_q) = (sql::indexes(driver, schema, table), sql::triggers(driver, schema, table));
+        let ddl_q = mysql.then(|| format!("SHOW CREATE TABLE {}", sql::qualified(driver, schema, table)));
         let (index_rows, fk_rows, trigger_rows, check_rows, comment_rows, property_rows, ddl_rows) = futures::join!(
             pool.rows(&index_q, MAX_META_ROWS),
             async {
-                if !keys {
+                if !keys || mysql {
                     return Ok::<Rows, IdeError>(Vec::new());
                 }
-                match pool.rows(&fk_q, MAX_META_ROWS).await {
+                match pool.rows(&sql::table_foreign_keys(driver, schema, table), MAX_META_ROWS).await {
                     Ok(rows) => Ok(rows),
                     Err(e) => {
                         tracing::warn!("foreign keys: {}", e.message);
@@ -1807,6 +1807,9 @@ impl DbManager {
                 }
             },
             async {
+                if mysql {
+                    return Ok::<Rows, IdeError>(Vec::new());
+                }
                 match sql::checks(driver, schema, table) {
                     Some(q) => pool.rows(&q, MAX_META_ROWS).await,
                     None => Ok::<Rows, IdeError>(Vec::new()),
@@ -1849,8 +1852,68 @@ impl DbManager {
                 }),
             }
         }
-        let fk_rows = fk_rows?;
-        let mut foreign_keys = group_foreign_keys(fk_rows, &[], driver != DbDriver::Sqlite);
+        let mysql_ddl = if mysql {
+            match ddl_rows {
+                Ok(rows) => rows.into_iter().next().and_then(|r| r.into_iter().nth(1).flatten()),
+                Err(e) => {
+                    tracing::warn!("table definition: {}", e.message);
+                    None
+                }
+            }
+            .filter(|ddl| !ddl.trim().is_empty())
+        } else {
+            None
+        };
+        let mysql_version = if mysql {
+            property_rows
+                .as_ref()
+                .ok()
+                .and_then(|rows| rows.first())
+                .and_then(|row| row.get(6))
+                .and_then(Option::as_deref)
+        } else {
+            None
+        };
+        let (mut foreign_keys, check_rows) = if let Some((fks, has_checks)) = mysql_ddl.as_deref().and_then(|ddl| {
+            sql::mysql_ddl_constraints(ddl, schema, table, sql::mysql_default_referential_action(mysql_version))
+        }) {
+            let check_rows = if has_checks {
+                match sql::checks(driver, schema, table) {
+                    Some(q) => pool.rows(&q, MAX_META_ROWS).await,
+                    None => Ok(Vec::new()),
+                }
+            } else {
+                Ok(Vec::new())
+            };
+            (fks, check_rows)
+        } else if mysql {
+            if mysql_ddl.is_some() {
+                tracing::warn!(
+                    "table definition: unrecognized SHOW CREATE TABLE output; falling back to catalog queries"
+                );
+            }
+            let fk_q = sql::table_foreign_keys(driver, schema, table);
+            let (fallback_fk, fallback_checks) = futures::join!(
+                async {
+                    match pool.rows(&fk_q, MAX_META_ROWS).await {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            tracing::warn!("foreign keys: {}", e.message);
+                            Vec::new()
+                        }
+                    }
+                },
+                async {
+                    match sql::checks(driver, schema, table) {
+                        Some(q) => pool.rows(&q, MAX_META_ROWS).await,
+                        None => Ok(Vec::new()),
+                    }
+                },
+            );
+            (group_foreign_keys(fallback_fk, &[], true), fallback_checks)
+        } else {
+            (group_foreign_keys(fk_rows?, &[], driver != DbDriver::Sqlite), check_rows)
+        };
         // SQLite keys that reference the primary key implicitly: look it up.
         for k in foreign_keys.iter_mut().filter(|k| k.ref_columns.is_empty()) {
             k.ref_columns = pool
@@ -1914,12 +1977,7 @@ impl DbManager {
                     } else if driver == DbDriver::SqlServer {
                         read_sqlserver_properties(&mut details, row);
                     } else if driver == DbDriver::Mysql {
-                        let ddl = ddl_rows.unwrap_or_else(|e| {
-                            tracing::warn!("table definition: {}", e.message);
-                            Vec::new()
-                        });
-                        let ddl = ddl.first().and_then(|r| r.get(1)).and_then(|d| d.as_deref());
-                        read_mysql_properties(&mut details, row, ddl);
+                        read_mysql_properties(&mut details, row, mysql_ddl.as_deref());
                     } else {
                         read_table_properties(&mut details, row);
                     }
